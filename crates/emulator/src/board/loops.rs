@@ -7,7 +7,9 @@
 //! boundary, which the scheduler places at the first device deadline,
 //! interrupt or runnable-peer turn.
 use super::*;
-use fujimod_emulator_cpu::loop_proof::{Advance, AdvanceFailure, Isa, Proof, State as Registers};
+use fujimod_emulator_cpu::loop_proof::{
+    Advance, AdvanceFailure, Isa, Proof, RegisterLoop, State as Registers,
+};
 use fujimod_emulator_cpu::loops::LoopMode;
 use fujimod_emulator_cpu::{Access, FastMmioRead, arm};
 use std::collections::BTreeMap;
@@ -61,6 +63,28 @@ impl MProfileLoops {
     }
 }
 
+/// Register-only countdown loops of Cortex-A7 cores, such as a cache clean
+/// by set/way, retired a whole ordered slice at a time. Host execution state
+/// only: neither modeled device state nor part of a keyframe.
+pub(super) struct AProfileLoops {
+    /// The loop each core last retired a slice in, with its instruction bytes.
+    found: Vec<Option<(Vec<u8>, RegisterLoop)>>,
+    /// Slices each core starts before it looks for a loop again, after a
+    /// slice that found none. Only how soon a loop is found depends on it.
+    backoff: Vec<u8>,
+    /// Entries retired without executing them, per core.
+    retired: Vec<u64>,
+}
+impl AProfileLoops {
+    pub(super) fn new(cores: usize) -> Self {
+        Self {
+            found: (0..cores).map(|_| None).collect(),
+            backoff: vec![0; cores],
+            retired: vec![0; cores],
+        }
+    }
+}
+
 impl Board {
     pub fn set_loop_mode(&self, mode: LoopMode) -> Result<(), String> {
         for cpu in self
@@ -93,6 +117,12 @@ impl Board {
                     if state.mprofile[core].is_some() {
                         counters.extend(&state.mprofile_loops.counters[core]);
                     }
+                    if state.aprofile_loops.retired[core] != 0 {
+                        counters.insert(
+                            "loop_retired_slice_instructions".into(),
+                            state.aprofile_loops.retired[core],
+                        );
+                    }
                     Ok(json!(counters))
                 })
                 .collect::<Result<Vec<_>, String>>()?,
@@ -110,6 +140,115 @@ impl State {
                     .filter(|(released, waiting)| **released && !**waiting)
                     .count()
                     == 1)
+    }
+    /// Retire a whole ordered slice of a Cortex-A7 core whose next
+    /// instruction, at `pc`, belongs to a register-only countdown loop
+    /// (`RegisterLoop`, with set/way cache maintenance as its only system
+    /// operation), when the slice's `budget` entries all stay inside the loop.
+    /// The registers become those of executing the slice and its entries are
+    /// charged as executed. Nothing else can observe them:
+    /// - the loop reads and writes no memory, so no device or peer sees it,
+    ///   and the scheduler already bounds the budget at the next event;
+    /// - no interrupt the core would take is pending, and the loop changes
+    ///   neither the pins nor the masks;
+    /// - the backend reports no observer of the loop's instructions and no
+    ///   data-cache model that maintenance by set/way would drive.
+    pub(super) fn retire_aprofile_loop(
+        &mut self,
+        cpu: &dyn Cpu,
+        core: usize,
+        pc: u64,
+        cpsr: u32,
+        budget: u64,
+    ) -> Result<bool, String> {
+        // ARM state outside IT blocks, privileged (maintenance by set/way is
+        // undefined in User mode) and no deliverable IRQ or FIQ.
+        let (irq, fiq) = self.pins[core];
+        if self.execution_policy != ExecutionPolicy::Exact
+            || self.parallel.is_some()
+            || self.mprofile_loops.mode != LoopMode::Accelerate
+            || cpsr & 0x0700_fc20 != 0
+            || cpsr & 31 == 0x10
+            || irq && cpsr & 0x80 == 0
+            || fiq && cpsr & 0x40 == 0
+        {
+            return Ok(false);
+        }
+        let found = &self.aprofile_loops.found[core];
+        let cached = found.as_ref().is_some_and(|(bytes, proof)| {
+            let (start, branch) = proof.span();
+            (start..=branch).contains(&pc) && {
+                let mut current = [0; 64];
+                let current = &mut current[..bytes.len()];
+                cpu.read_virtual(start, Access::Fetch, current).is_ok() && current == &bytes[..]
+            }
+        });
+        if !cached {
+            // Looking costs a code read on every slice of ordinary code.
+            let backoff = &mut self.aprofile_loops.backoff[core];
+            if *backoff != 0 {
+                *backoff -= 1;
+                return Ok(false);
+            }
+            *backoff = 7;
+            // A loop ends at most 60 bytes after its head: read the page's
+            // part of that reach on both sides of the PC.
+            let base = pc.saturating_sub(60).max(pc & !0xfff);
+            let end = (pc + 64).min((pc | 0xfff) + 1);
+            let mut code = [0; 124];
+            let code = &mut code[..(end - base) as usize];
+            if cpu.read_virtual(base, Access::Fetch, code).is_err() {
+                return Ok(false);
+            }
+            let Some(proof) = RegisterLoop::enclosing(
+                base,
+                code,
+                pc,
+                fujimod_emulator_cpu::armv7a::data_cache_set_way,
+            ) else {
+                return Ok(false);
+            };
+            let (start, branch) = proof.span();
+            let bytes = code[(start - base) as usize..(branch + 4 - base) as usize].to_vec();
+            self.aprofile_loops.found[core] = Some((bytes, proof));
+            self.aprofile_loops.backoff[core] = 0;
+        }
+        let (_, proof) = self.aprofile_loops.found[core].as_ref().unwrap();
+        let (start, branch) = proof.span();
+        if cpu.observes_code(start, branch) != Some(false) {
+            return Ok(false);
+        }
+        let mut values = [0; 15];
+        cpu.read_scalars(&arm::CORE[..15], &mut values)?;
+        let before = Registers {
+            registers: values.map(|value| value as u32),
+            cpsr,
+        };
+        let Some((after, next, entries)) = proof.run(before, pc, budget) else {
+            return Ok(false);
+        };
+        if entries != budget {
+            // The loop ends inside the slice: the engine runs it.
+            return Ok(false);
+        }
+        for (r, value) in after.registers.iter().enumerate() {
+            if *value != before.registers[r] {
+                set(cpu, arm::CORE[r], u64::from(*value))?;
+            }
+        }
+        if after.cpsr != cpsr {
+            set(cpu, arm::CPSR, u64::from(after.cpsr))?;
+        }
+        set(cpu, Register::Pc, next)?;
+        self.account(core, entries)?;
+        self.instructions[core] = self.instructions[core]
+            .checked_add(entries)
+            .ok_or("instruction counter overflow")?;
+        // The engine did not run: its progress counter still holds its last
+        // run's entries, which are already accounted.
+        self.accounted[core] = cpu.instruction_progress().unwrap_or(0);
+        self.aprofile_loops.retired[core] += entries;
+        Ok(true)
     }
     /// Fast-forward an M-profile core whose next instruction, at `pc`, is a
     /// proven T32 loop branch. On success the core stops at that branch with

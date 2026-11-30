@@ -164,6 +164,7 @@ impl State {
             // Host loop fast-forward configuration, wiring and counters; the
             // proof leaves no architectural trace to restore.
             mprofile_loops: _,
+            aprofile_loops: _,
             // Host-only diagnostics; not part of a keyframe.
             access_histogram: _,
             store_observer: _,

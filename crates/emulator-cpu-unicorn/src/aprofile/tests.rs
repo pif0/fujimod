@@ -600,3 +600,33 @@ fn a32_thumb_code_runs_one_counted_instruction_per_block() {
         assert_eq!(value(&cpu, arm::CORE[3]), if budget == 6 { 5 } else { 0 });
     }
 }
+
+unsafe fn ignore_entry(_: u64, _: u32, _: *mut std::ffi::c_void) {}
+
+#[test]
+fn code_is_observed_where_an_instruction_hook_or_entry_trace_covers_it() {
+    let raw = crate::test_support::library()
+        .open(Model::CortexA7, 1 << 20)
+        .unwrap();
+    let cpu = Core::new(raw, Memory::default()).unwrap();
+    cpu.map_zeroed(0, 0x8000, 7).unwrap();
+    assert_eq!(cpu.observes_code(0x1000, 0x1028), Some(false));
+    let hook = unsafe {
+        cpu.install_hook(Hook::Instruction {
+            callback: ignore_entry,
+            data: std::ptr::null_mut(),
+            range: HookRange::Inclusive {
+                begin: 0x1010,
+                end: 0x1010,
+            },
+        })
+    }
+    .unwrap();
+    assert_eq!(cpu.observes_code(0x1000, 0x100c), Some(false));
+    assert_eq!(cpu.observes_code(0x1000, 0x1010), Some(true));
+    assert_eq!(cpu.observes_code(0x1010, 0x1028), Some(true));
+    cpu.remove_hook(hook).unwrap();
+    assert_eq!(cpu.observes_code(0x1000, 0x1028), Some(false));
+    cpu.set_entry_trace(16).unwrap();
+    assert_eq!(cpu.observes_code(0x1000, 0x1028), Some(true));
+}

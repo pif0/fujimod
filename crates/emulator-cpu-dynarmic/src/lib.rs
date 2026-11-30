@@ -3440,6 +3440,26 @@ impl Cpu for Core {
         Ok(())
     }
 
+    fn observes_code(&self, begin: u64, end: u64) -> Option<bool> {
+        // Block hooks are refused, and with no data-cache model set/way
+        // maintenance changes nothing here.
+        Some(
+            self.shared
+                .observers
+                .borrow()
+                .iter()
+                .any(|(_, hook)| match *hook {
+                    Hook::Instruction { range, .. } => match range {
+                        HookRange::All => true,
+                        HookRange::Inclusive {
+                            begin: low,
+                            end: high,
+                        } => low <= end && begin <= high,
+                    },
+                    _ => false,
+                }),
+        )
+    }
     fn set_loop_mode(&self, mode: fujimod_emulator_cpu::loops::LoopMode) -> Result<(), String> {
         if self.model == Model::CortexM4 && mode != fujimod_emulator_cpu::loops::LoopMode::Disabled
         {
@@ -6210,6 +6230,29 @@ mod tests {
         }
         .unwrap();
         assert!(cpu.shared.watched_pcs().is_none());
+    }
+
+    #[test]
+    fn code_is_observed_where_an_instruction_hook_covers_it() {
+        let mut entries = Entries {
+            cpu: std::ptr::null(),
+            seen: vec![],
+            stop_at: None,
+        };
+        let cpu = watched_adds(&mut entries);
+        assert_eq!(cpu.observes_code(0x1000, 0x100c), Some(false));
+        assert_eq!(cpu.observes_code(0x1014, 0x101c), Some(false));
+        assert_eq!(cpu.observes_code(0x1000, 0x1010), Some(true));
+        assert_eq!(cpu.observes_code(0x1010, 0x1020), Some(true));
+        unsafe {
+            cpu.install_hook(Hook::Instruction {
+                callback: record_entry,
+                data: (&mut entries as *mut Entries).cast(),
+                range: HookRange::All,
+            })
+        }
+        .unwrap();
+        assert_eq!(cpu.observes_code(0x1000, 0x100c), Some(true));
     }
 
     #[test]

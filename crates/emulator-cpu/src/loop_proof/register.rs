@@ -88,6 +88,8 @@ impl ShiftCountLoop {
 }
 
 pub struct RegisterLoop {
+    start: u64,
+    branch: u64,
     counter: usize,
     before: Vec<Op>,
     inner: Option<(Operand, Box<RegisterLoop>)>,
@@ -212,6 +214,8 @@ impl RegisterLoop {
         }
 
         Some(Self {
+            start,
+            branch: start + 4 * body.len() as u64,
             counter,
             instructions: (before.len() + after.len() + 1) as u64,
             before,
@@ -220,6 +224,86 @@ impl RegisterLoop {
             inputs,
             writes,
         })
+    }
+
+    /// The outermost loop whose body holds `pc`, decoded from `code`, the
+    /// instruction bytes from `base` on. Each candidate is a later branch
+    /// back to at most `pc`; the farthest one that decodes is the outermost.
+    pub fn enclosing(
+        base: u64,
+        code: &[u8],
+        pc: u64,
+        no_effect: impl Fn(u32) -> bool,
+    ) -> Option<Self> {
+        let first = usize::try_from(pc.checked_sub(base)? / 4).ok()?;
+        let (words, _) = code.as_chunks::<4>();
+        let head = |at: usize| {
+            let word = u32::from_le_bytes(words[at]);
+            let start = a32::target(base + 4 * at as u64, word)?;
+            (word >> 28 == 10 && start <= pc && start >= base).then_some(start)
+        };
+        // Most code has no such branch: decide that before decoding.
+        let last = (first..words.len()).rev().find(|&at| head(at).is_some())?;
+        let words: Vec<_> = words[..=last]
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect();
+        (first..=last).rev().find_map(|at| {
+            let start = head(at)?;
+            let from = ((start - base) / 4) as usize;
+            Self::parse(start, &words[from..=at], &no_effect, true)
+        })
+    }
+
+    /// The loop head and the address of the branch that closes the loop.
+    pub fn span(&self) -> (u64, u64) {
+        (self.start, self.branch)
+    }
+
+    /// Execute at most `budget` entries from `pc`, an instruction of this
+    /// loop, one entry per instruction as the processor counts them. A taken
+    /// branch evaluates the whole iterations that fit at once. Returns the
+    /// state, the next PC (the one after the branch once the loop is left)
+    /// and the entries consumed.
+    pub fn run(&self, mut state: State, mut pc: u64, budget: u64) -> Option<(State, u64, u64)> {
+        let mut entries = 0;
+        while entries < budget && (self.start..=self.branch).contains(&pc) {
+            if pc == self.branch {
+                if !crate::arm::condition_passes(10, state.cpsr) {
+                    pc += 4;
+                } else if let Some((next, consumed)) = self.advance(state, budget - entries) {
+                    state = next;
+                    entries += consumed;
+                    continue;
+                } else {
+                    pc = self.start;
+                }
+                entries += 1;
+                continue;
+            }
+            let mut index = ((pc - self.start) / 4) as usize;
+            let op = if let Some(&op) = self.before.get(index) {
+                op
+            } else {
+                index -= self.before.len();
+                if let Some((_, child)) = &self.inner {
+                    let (start, branch) = child.span();
+                    if pc <= branch {
+                        let (next, at, consumed) = child.run(state, pc, budget - entries)?;
+                        (state, pc) = (next, at);
+                        entries += consumed;
+                        continue;
+                    }
+                    index -= ((branch - start) / 4 + 1) as usize;
+                }
+                *self.after.get(index)?
+            };
+            state = Proof::apply_ops(state, &[op], |_, _| None).ok()?;
+            pc += 4;
+            entries += 1;
+        }
+        Some((state, pc, entries))
     }
 
     /// Return the new state at the same branch and exact guest entries
@@ -355,5 +439,95 @@ mod tests {
         let mut variant_count = NESTED;
         variant_count[0] = 0xe1a0_1000; // mov r1, r0
         assert!(decode(variant_count, armv7a::data_cache_set_way).is_none());
+    }
+
+    /// A clean-and-invalidate by set/way walk over one cache level, between
+    /// an unrelated instruction before it and one after it.
+    const WALK: [u32; 13] = [
+        0xe3a0_0000, // mov r0, #0
+        0xe1a0_9004, // mov r9, r4
+        0xe18a_b519, // orr r11, r10, r9, lsl r5
+        0xe18b_b217, // orr r11, r11, r7, lsl r2
+        0xe356_0001, // cmp r6, #1
+        0x0e07_bf5e, // dccisweq r11
+        0xe356_0002, // cmp r6, #2
+        0x0e07_bf5a, // dccsweq r11
+        0xe259_9001, // subs r9, r9, #1
+        0xaaff_fff7, // bge to the first orr
+        0xe257_7001, // subs r7, r7, #1
+        0xaaff_fff4, // bge to mov r9, r4
+        0xf57f_f04f, // dsb sy
+    ];
+
+    fn walk() -> (RegisterLoop, State) {
+        let bytes = WALK
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let walk =
+            RegisterLoop::enclosing(0x4000, &bytes, 0x4010, armv7a::data_cache_set_way).unwrap();
+        let mut state = State {
+            registers: [0; 15],
+            cpsr: 0x6000_015f,
+        };
+        state.registers[2] = 6; // set shift
+        state.registers[4] = 7; // ways - 1
+        state.registers[5] = 29; // way shift
+        state.registers[6] = 1; // clean and invalidate
+        state.registers[7] = 20; // sets - 1
+        state.registers[10] = 2; // level 2
+        (walk, state)
+    }
+
+    #[test]
+    fn finds_the_outermost_loop_from_any_instruction_of_it() {
+        let bytes = WALK
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        for pc in (0x4004..=0x402c).step_by(4) {
+            let walk =
+                RegisterLoop::enclosing(0x4000, &bytes, pc, armv7a::data_cache_set_way).unwrap();
+            assert_eq!(walk.span(), (0x4004, 0x402c), "{pc:#x}");
+        }
+        for pc in [0x4000, 0x4030] {
+            assert!(
+                RegisterLoop::enclosing(0x4000, &bytes, pc, armv7a::data_cache_set_way).is_none()
+            );
+        }
+        assert!(RegisterLoop::enclosing(0x4000, &bytes, 0x4010, |_| false).is_none());
+    }
+
+    #[test]
+    fn runs_exact_entries_from_any_instruction_like_single_steps() {
+        let (walk, start) = walk();
+        // Single entries never evaluate whole iterations: they are the
+        // instruction-by-instruction reference.
+        let mut reference = vec![(start, 0x4004)];
+        loop {
+            let (state, pc) = *reference.last().unwrap();
+            let (state, pc, entries) = walk.run(state, pc, 1).unwrap();
+            if entries == 0 {
+                break;
+            }
+            reference.push((state, pc));
+        }
+        // 21 sets of 8 ways, 8 instructions per way and 3 per set.
+        assert_eq!(reference.len() - 1, 21 * (8 * 8 + 3));
+        let (last, exit) = *reference.last().unwrap();
+        assert_eq!(exit, 0x4030);
+        assert_eq!(last.registers[7], u32::MAX);
+        assert_eq!(last.registers[9], u32::MAX);
+        assert_eq!(last.registers[11], 2);
+        assert_eq!(last.cpsr, 0x8000_015f);
+        for from in (0..reference.len()).step_by(7) {
+            for budget in [1, 2, 7, 8, 9, 66, 67, 68, 500, 1000, 5000] {
+                let (state, pc) = reference[from];
+                let (after, next, entries) = walk.run(state, pc, budget).unwrap();
+                let to = (from + budget as usize).min(reference.len() - 1);
+                assert_eq!(entries as usize, to - from, "from {from} budget {budget}");
+                assert_eq!((after, next), reference[to], "from {from} budget {budget}");
+            }
+        }
     }
 }

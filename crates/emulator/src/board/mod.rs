@@ -367,6 +367,7 @@ struct State {
     device_guard: Option<harness::DeviceGuard>,
     memory_access: bool,
     mprofile_loops: loops::MProfileLoops,
+    aprofile_loops: loops::AProfileLoops,
     access_histogram: Option<access_histogram::SharedStatistics>,
     store_observer: Option<Vec<StoreObserverCounters>>,
     callback_service_time: Option<callback_timing::SharedStatistics>,
@@ -1102,6 +1103,7 @@ impl Board {
             device_guard: None,
             memory_access: false,
             mprofile_loops: loops::MProfileLoops::new(n),
+            aprofile_loops: loops::AProfileLoops::new(n),
             access_histogram: register_access_histogram.clone(),
             store_observer: store_observer.clone(),
             callback_service_time: callback_service_time.clone(),
@@ -2410,14 +2412,37 @@ impl Board {
             }
             // The start address carries the Thumb bit on cores with both
             // instruction sets: read the PC and the status in one call.
-            let (pc, thumb) = match cpu.model() {
-                fujimod_emulator_cpu::Model::CortexM4 => (scalar(&**cpu, Register::Pc)?, true),
+            let (pc, status) = match cpu.model() {
+                fujimod_emulator_cpu::Model::CortexM4 => {
+                    (scalar(&**cpu, Register::Pc)?, Some(0x20))
+                }
                 fujimod_emulator_cpu::Model::CortexR5F | fujimod_emulator_cpu::Model::CortexA7 => {
                     let mut values = [0; 2];
                     cpu.read_scalars(&[Register::Pc, Register::Pstate], &mut values)?;
-                    (values[0], values[1] & 0x20 != 0)
+                    (values[0], Some(values[1] as u32))
                 }
-                _ => (scalar(&**cpu, Register::Pc)?, false),
+                _ => (scalar(&**cpu, Register::Pc)?, None),
+            };
+            let thumb = status.is_some_and(|status| status & 0x20 != 0);
+            // A Cortex-A7 slice that stays inside a register-only countdown
+            // loop retires without running the engine.
+            let retired = match status {
+                Some(cpsr)
+                    if stable
+                        && !blocks
+                        && cpu.model() == fujimod_emulator_cpu::Model::CortexA7
+                        && self.isolated_core.get().is_none()
+                        && !self.isolated_caller.get() =>
+                {
+                    self.state.borrow_mut().retire_aprofile_loop(
+                        &**cpu,
+                        core,
+                        pc,
+                        cpsr,
+                        budget as u64,
+                    )?
+                }
+                _ => false,
             };
             let mut engine_guard =
                 fujimod_perf::engine_run(u8::try_from(core).unwrap_or(u8::MAX), false);
@@ -2442,7 +2467,9 @@ impl Board {
                 }));
             }
             let native_mprofile = mprofile_batches(&**cpu) && !threaded_mprofile;
-            let mut result = if native_mprofile {
+            let mut result = if retired {
+                Ok(fujimod_emulator_cpu::Exit::Stopped)
+            } else if native_mprofile {
                 self.run_mprofile_batches(core, budget as u64)
             } else {
                 cpu.run(request)
@@ -2452,7 +2479,7 @@ impl Board {
             // PC. Resume the same slice at once: the stop is not a scheduling
             // boundary, so nothing else may run in between.
             loop {
-                while result.is_ok() {
+                while result.is_ok() && !retired {
                     let resync = self.code_resync(core)?;
                     let mut s = self.state.borrow_mut();
                     let resume = s.blocks[core]

@@ -1023,3 +1023,111 @@ fn m4_ssp_receive_polls_match_instruction_execution() {
         }
     }
 }
+
+/// Two Cortex-A7 cores at 0x1000 and 0x2000, each cleaning and invalidating
+/// a 10-set, 4-way cache by set/way and then waiting for an interrupt.
+fn a7_walks(mode: LoopMode) -> Board {
+    let library = Library::linked().unwrap();
+    let backing = Backing::aligned_zeros(0x4000, 4096).unwrap();
+    let memory = fujimod_emulator_cpu_unicorn::memory::Memory::default();
+    let cpus = (0..2u64)
+        .map(|core| {
+            let raw = library.open(Model::CortexA7, 1024 * 1024).unwrap();
+            let cpu =
+                fujimod_emulator_cpu_unicorn::aprofile::Core::new(raw, memory.clone()).unwrap();
+            unsafe {
+                cpu.map_physical(
+                    0,
+                    0,
+                    0x4000,
+                    7,
+                    std::ptr::NonNull::new(backing.as_ptr()).unwrap(),
+                )
+                .unwrap();
+            }
+            set(&cpu, arm::CPSR, 0xd3).unwrap();
+            set(&cpu, Register::Pc, 0x1000 + core * 0x1000).unwrap();
+            for (r, value) in [(2, 6), (4, 3), (5, 30), (6, 1), (7, 9), (10, 2)] {
+                set(&cpu, arm::CORE[r], value).unwrap();
+            }
+            Box::new(cpu) as Box<dyn Cpu>
+        })
+        .collect();
+    let mut board = Board::new(
+        cpus,
+        Bus::new(bus::Mode::Strict),
+        Ratio::new(7, 3).unwrap(),
+        None,
+        vec![true; 2],
+        memory::Memory::new(vec![(0, backing)], vec![memory::BusMapping::ram(0, 0x4000)]).unwrap(),
+    )
+    .unwrap();
+    board.set_execution_policy(ExecutionPolicy::Exact).unwrap();
+    let code = [
+        0xe1a0_9004u32, // mov r9, r4
+        0xe18a_b519,    // orr r11, r10, r9, lsl r5
+        0xe18b_b217,    // orr r11, r11, r7, lsl r2
+        0xe356_0001,    // cmp r6, #1
+        0x0e07_bf5e,    // dccisweq r11
+        0xe356_0002,    // cmp r6, #2
+        0x0e07_bf5a,    // dccsweq r11
+        0xe259_9001,    // subs r9, r9, #1
+        0xaaff_fff7,    // bge to the first orr
+        0xe257_7001,    // subs r7, r7, #1
+        0xaaff_fff4,    // bge to mov r9, r4
+        0xe3a0_0077,    // mov r0, #0x77
+        0xe320_f003,    // wfi
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect::<Vec<_>>();
+    board.write_memory(0, 0x1000, &code).unwrap();
+    board.write_memory(0, 0x2000, &code).unwrap();
+    board.set_loop_mode(mode).unwrap();
+    board
+}
+fn a7_state(board: &Board) -> (Vec<u64>, u64, Vec<u64>) {
+    let registers = (0..2)
+        .flat_map(|core| {
+            arm::CORE[..15]
+                .iter()
+                .chain([arm::CPSR, Register::Pc].iter())
+                .map(move |&r| board.read_register(core, r).unwrap())
+        })
+        .collect();
+    (board.instruction_counts(), board.now(), registers)
+}
+fn a7_retired(board: &Board, core: usize) -> u64 {
+    board.loop_statistics().unwrap()[core]["loop_retired_slice_instructions"]
+        .as_u64()
+        .unwrap_or(0)
+}
+#[test]
+fn a7_slices_inside_a_set_way_walk_retire_exactly() {
+    for quantum in [1, 7, 64, 1000] {
+        for watched in [false, true] {
+            let mut off = a7_walks(LoopMode::Disabled);
+            let mut on = a7_walks(LoopMode::Accelerate);
+            // An observer inside the loop sees every entry: no retirement.
+            let _points = watched.then(|| on.instruction_points_begin(0, vec![0x1014]).unwrap());
+            for count in [5, 50, 130, 400, 200] {
+                off.run_for_instructions(count, quantum).unwrap();
+                on.run_for_instructions(count, quantum).unwrap();
+                assert_eq!(a7_state(&on), a7_state(&off), "quantum={quantum}");
+            }
+            let context = format!("quantum={quantum} watched={watched}");
+            assert_eq!(
+                on.read_register(0, arm::CORE[0]).unwrap(),
+                0x77,
+                "{context}"
+            );
+            assert_eq!(
+                on.read_register(0, arm::CORE[7]).unwrap(),
+                u64::from(u32::MAX)
+            );
+            assert_eq!(a7_retired(&on, 0) > 0, !watched, "{context}");
+            assert!(a7_retired(&on, 1) > 0, "{context}");
+            assert_eq!(a7_retired(&off, 0) + a7_retired(&off, 1), 0);
+        }
+    }
+}

@@ -1137,6 +1137,15 @@ pub trait Cpu {
     fn hook_count(&self) -> Option<usize> {
         None
     }
+    /// Whether executing the instructions at `[begin, end]` reaches anything
+    /// beyond the registers it writes: an instruction or block hook covering
+    /// them, an entry trace, or a data-cache model that set/way maintenance
+    /// drives. An owner may retire register-only loops there without
+    /// executing them only on `Some(false)`; `None` means the backend cannot
+    /// tell.
+    fn observes_code(&self, _begin: u64, _end: u64) -> Option<bool> {
+        None
+    }
     /// Host address of the external backing this processor maps at `address`,
     /// when one mapping covers all `bytes`. Reads through it see what the
     /// processor's own memory reads see. The pointer stays valid until the

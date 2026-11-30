@@ -144,6 +144,16 @@ impl Cpu for Core {
         }
         Ok(())
     }
+    fn observes_code(&self, begin: u64, end: u64) -> Option<bool> {
+        let e = &self.execution;
+        let index = e.index.borrow();
+        Some(
+            index.instructions.any_in(begin, end)
+                || index.blocks.any_in(begin, end)
+                || e.trace.borrow().is_some()
+                || e.coherence.borrow().is_some(),
+        )
+    }
     fn set_loop_mode(&self, mode: loops::LoopMode) -> Result<(), String> {
         let e = &self.execution;
         e.memory.require_stopped()?;
